@@ -1996,20 +1996,26 @@ class LlamaCppBackend:
                     )
                     _final_prompt = (_metadata_usage or {}).get("prompt_tokens", 0)
                     if _metadata_usage or _metadata_timings:
-                        _merged_timings = dict(_metadata_timings) if _metadata_timings else {}
+                        _merged_timings = (
+                            dict(_metadata_timings) if _metadata_timings else {}
+                        )
                         if _accumulated_prompt_ms or _accumulated_predicted_ms:
                             _merged_timings["prompt_ms"] = (
-                                _merged_timings.get("prompt_ms", 0) + _accumulated_prompt_ms
+                                _merged_timings.get("prompt_ms", 0)
+                                + _accumulated_prompt_ms
                             )
                             _merged_timings["predicted_ms"] = (
-                                _merged_timings.get("predicted_ms", 0) + _accumulated_predicted_ms
+                                _merged_timings.get("predicted_ms", 0)
+                                + _accumulated_predicted_ms
                             )
                             _total_predicted_n = (
-                                _merged_timings.get("predicted_n", 0) + _accumulated_predicted_n
+                                _merged_timings.get("predicted_n", 0)
+                                + _accumulated_predicted_n
                             )
                             _merged_timings["predicted_n"] = _total_predicted_n
                             _total_prompt_n = (
-                                _merged_timings.get("prompt_n", 0) + _accumulated_prompt_n
+                                _merged_timings.get("prompt_n", 0)
+                                + _accumulated_prompt_n
                             )
                             _merged_timings["prompt_n"] = _total_prompt_n
                             _merged_timings["cache_n"] = (
