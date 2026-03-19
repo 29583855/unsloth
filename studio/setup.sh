@@ -182,6 +182,8 @@ if [ -d "$SCRIPT_DIR/backend/core/data_recipe/oxc-validator" ] && command -v npm
 fi
 
 # ── 6. Python venv + deps ──
+REQUESTED_PYTHON="${UNSLOTH_STUDIO_SETUP_PYTHON:-}"
+SUPPRESS_LAUNCH_HINT="${UNSLOTH_STUDIO_SUPPRESS_LAUNCH_HINT:-0}"
 
 # ── 6a. Discover best Python >= 3.11 and < 3.14 (i.e. 3.11.x, 3.12.x, or 3.13.x) ──
 MIN_PY_MINOR=11   # minimum minor version (>= 3.11)
@@ -190,56 +192,86 @@ BEST_PY=""
 BEST_MAJOR=0
 BEST_MINOR=0
 
-# Collect candidate python3 binaries (python3, python3.9, python3.10, …)
-for candidate in $(compgen -c python3 2>/dev/null | grep -E '^python3(\.[0-9]+)?$' | sort -u); do
-    if ! command -v "$candidate" &>/dev/null; then
-        continue
-    fi
-    # Get version string, e.g. "Python 3.12.5"
-    ver_str=$("$candidate" --version 2>&1) || continue
-    ver_str=$(echo "$ver_str" | awk '{print $2}')
-    py_major=$(echo "$ver_str" | cut -d. -f1)
-    py_minor=$(echo "$ver_str" | cut -d. -f2)
-
-    # Skip anything that isn't Python 3
-    if [ "$py_major" -ne 3 ] 2>/dev/null; then
-        continue
+if [ -n "$REQUESTED_PYTHON" ]; then
+    if [ ! -x "$REQUESTED_PYTHON" ]; then
+        echo "❌ ERROR: UNSLOTH_STUDIO_SETUP_PYTHON is not executable: $REQUESTED_PYTHON"
+        exit 1
     fi
 
-    # Skip versions below 3.12 (require > 3.11)
-    if [ "$py_minor" -lt "$MIN_PY_MINOR" ] 2>/dev/null; then
-        continue
+    BEST_PY="$REQUESTED_PYTHON"
+    BEST_VER=$("$BEST_PY" --version 2>&1 | awk '{print $2}')
+    BEST_MAJOR=$(echo "$BEST_VER" | cut -d. -f1)
+    BEST_MINOR=$(echo "$BEST_VER" | cut -d. -f2)
+
+    if [ "$BEST_MAJOR" -ne 3 ] 2>/dev/null; then
+        echo "❌ ERROR: Requested setup python is not Python 3: $BEST_PY ($BEST_VER)"
+        exit 1
+    fi
+    if [ "$BEST_MINOR" -lt "$MIN_PY_MINOR" ] 2>/dev/null; then
+        echo "❌ ERROR: Requested setup python is too old: $BEST_PY ($BEST_VER)"
+        exit 1
+    fi
+    if [ "$BEST_MINOR" -gt "$MAX_PY_MINOR" ] 2>/dev/null; then
+        echo "❌ ERROR: Requested setup python is too new: $BEST_PY ($BEST_VER)"
+        exit 1
     fi
 
-    # Skip versions above 3.13 (require < 3.14)
-    if [ "$py_minor" -gt "$MAX_PY_MINOR" ] 2>/dev/null; then
-        continue
-    fi
-
-    # Keep the highest qualifying version
-    if [ "$py_minor" -gt "$BEST_MINOR" ]; then
-        BEST_PY="$candidate"
-        BEST_MAJOR="$py_major"
-        BEST_MINOR="$py_minor"
-    fi
-done
-echo "finished finding best python"
-if [ -z "$BEST_PY" ]; then
-    echo "❌ ERROR: No Python version between 3.${MIN_PY_MINOR} and 3.${MAX_PY_MINOR} found on this system."
-    echo "   Detected Python 3 installations:"
+    echo "✅ Using requested setup python: $BEST_PY ($BEST_VER)"
+else
+    # Collect candidate python3 binaries (python3, python3.9, python3.10, …)
     for candidate in $(compgen -c python3 2>/dev/null | grep -E '^python3(\.[0-9]+)?$' | sort -u); do
-        if command -v "$candidate" &>/dev/null; then
-            echo "     - $candidate ($($candidate --version 2>&1))"
+        if ! command -v "$candidate" &>/dev/null; then
+            continue
+        fi
+
+        # Get version string, e.g. "Python 3.12.5"
+        ver_str=$("$candidate" --version 2>&1) || continue
+        ver_str=$(echo "$ver_str" | awk '{print $2}')
+        py_major=$(echo "$ver_str" | cut -d. -f1)
+        py_minor=$(echo "$ver_str" | cut -d. -f2)
+
+        # Skip anything that isn't Python 3
+        if [ "$py_major" -ne 3 ] 2>/dev/null; then
+            continue
+        fi
+
+        # Skip versions below 3.11
+        if [ "$py_minor" -lt "$MIN_PY_MINOR" ] 2>/dev/null; then
+            continue
+        fi
+
+        # Skip versions above 3.13
+        if [ "$py_minor" -gt "$MAX_PY_MINOR" ] 2>/dev/null; then
+            continue
+        fi
+
+        # Keep the highest qualifying version
+        if [ "$py_minor" -gt "$BEST_MINOR" ]; then
+            BEST_PY="$candidate"
+            BEST_MAJOR="$py_major"
+            BEST_MINOR="$py_minor"
         fi
     done
-    echo ""
-    echo "   Please install Python 3.${MIN_PY_MINOR} or 3.${MAX_PY_MINOR}."
-    echo "   For example:  sudo apt install python3.12 python3.12-venv"
-    exit 1
-fi
 
-BEST_VER=$("$BEST_PY" --version 2>&1 | awk '{print $2}')
-echo "✅ Using $BEST_PY ($BEST_VER) — compatible (3.${MIN_PY_MINOR}.x – 3.${MAX_PY_MINOR}.x)"
+    echo "finished finding best python"
+
+    if [ -z "$BEST_PY" ]; then
+        echo "❌ ERROR: No Python version between 3.${MIN_PY_MINOR} and 3.${MAX_PY_MINOR} found on this system."
+        echo "   Detected Python 3 installations:"
+        for candidate in $(compgen -c python3 2>/dev/null | grep -E '^python3(\.[0-9]+)?$' | sort -u); do
+            if command -v "$candidate" &>/dev/null; then
+                echo "     - $candidate ($($candidate --version 2>&1))"
+            fi
+        done
+        echo ""
+        echo "   Please install Python 3.${MIN_PY_MINOR} or 3.${MAX_PY_MINOR}."
+        echo "   For example: sudo apt install python3.12 python3.12-venv"
+        exit 1
+    fi
+
+    BEST_VER=$("$BEST_PY" --version 2>&1 | awk '{print $2}')
+    echo "✅ Using $BEST_PY ($BEST_VER) — compatible (3.${MIN_PY_MINOR}.x – 3.${MAX_PY_MINOR}.x)"
+fi
 
 REQ_ROOT="$SCRIPT_DIR/backend/requirements"
 SINGLE_ENV_CONSTRAINTS="$REQ_ROOT/single-env/constraints.txt"
@@ -518,12 +550,18 @@ if [ "$IS_COLAB" = true ]; then
     echo "║ from colab import start              ║"
     echo "║ start()                              ║"
     echo "╚══════════════════════════════════════╝"
+elif [ "$SUPPRESS_LAUNCH_HINT" = false ]; then
+    echo "╔══════════════════════════════════════╗"
+    echo "║           Setup Complete!            ║"
+    echo "╚══════════════════════════════════════╝"
+    echo ""
+    echo "Launch with:"
+    echo ""
+    echo "  source \"$HOME/.unsloth/studio/.venv/bin/activate\""
+    echo "  unsloth studio -H 0.0.0.0 -p 8888"
+    echo ""
 else
     echo "╔══════════════════════════════════════╗"
     echo "║           Setup Complete!            ║"
-    echo "╠══════════════════════════════════════╣"
-    echo "║ Launch with:                         ║"
-    echo "║                                      ║"
-    echo "║ unsloth studio -H 0.0.0.0 -p 8888    ║"
     echo "╚══════════════════════════════════════╝"
 fi
