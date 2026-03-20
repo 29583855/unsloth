@@ -7,23 +7,27 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
+import re
 from itertools import islice
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, UploadFile, File as FastAPIFile, Form
 from data_designer_unstructured_seed.chunking import (
     build_unstructured_preview_rows,
+    normalize_unstructured_text,
     resolve_chunking,
 )
 from core.data_recipe.jsonable import to_preview_jsonable
-from utils.paths import ensure_dir, seed_uploads_root
+from utils.paths import ensure_dir, seed_uploads_root, unstructured_uploads_root
 
 from models.data_recipe import (
     SeedInspectRequest,
     SeedInspectResponse,
     SeedInspectUploadRequest,
+    UnstructuredFileUploadResponse,
 )
 
 router = APIRouter()
@@ -31,8 +35,21 @@ router = APIRouter()
 DATA_EXTS = (".parquet", ".jsonl", ".json", ".csv")
 DEFAULT_SPLIT = "train"
 LOCAL_UPLOAD_EXTS = {".csv", ".json", ".jsonl"}
-UNSTRUCTURED_UPLOAD_EXTS = {".txt", ".md"}
+UNSTRUCTURED_ALLOWED_EXTS = {".pdf", ".docx", ".txt", ".md"}
 SEED_UPLOAD_DIR = seed_uploads_root()
+UNSTRUCTURED_UPLOAD_ROOT = unstructured_uploads_root()
+MAX_FILE_SIZE = 50 * 1024 * 1024  # 50MB
+MAX_TOTAL_SIZE = 500 * 1024 * 1024  # 500MB
+
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+def _validate_safe_id(value: str, label: str) -> str:
+    if not value or not _SAFE_ID_RE.match(value):
+        raise HTTPException(
+            400, f"Invalid {label}: must be alphanumeric/dash/underscore only"
+        )
+    return value
 
 
 def _serialize_preview_value(value: Any) -> Any:
@@ -177,7 +194,15 @@ def _read_preview_rows_from_local_file(
     ext = path.suffix.lower()
     try:
         if ext == ".csv":
-            df = pd.read_csv(path, nrows = preview_size)
+            df = pd.read_csv(path, nrows = preview_size, encoding = "utf-8-sig")
+            df.columns = df.columns.str.strip()
+            unnamed = [c for c in df.columns if c == "" or c.startswith("Unnamed:")]
+            if unnamed:
+                df = df.drop(columns = unnamed)
+                full_df = pd.read_csv(path, encoding = "utf-8-sig")
+                full_df.columns = full_df.columns.str.strip()
+                full_df = full_df.drop(columns = unnamed)
+                full_df.to_csv(path, index = False, encoding = "utf-8")
         elif ext == ".jsonl":
             df = pd.read_json(path, lines = True).head(preview_size)
         elif ext == ".json":
@@ -218,6 +243,36 @@ def _read_preview_rows_from_unstructured_file(
             status_code = 422, detail = f"seed inspect failed: {exc}"
         ) from exc
     return _serialize_preview_rows(rows)
+
+
+def _read_preview_rows_from_multi_files(
+    *,
+    block_id: str,
+    file_ids: list[str],
+    file_names: list[str],
+    preview_size: int,
+    chunk_size: int | None,
+    chunk_overlap: int | None,
+) -> list[dict[str, str]]:
+    from data_designer_unstructured_seed.chunking import build_multi_file_preview_rows
+
+    _validate_safe_id(block_id, "block_id")
+    block_dir = UNSTRUCTURED_UPLOAD_ROOT / block_id
+    file_entries: list[tuple[Path, str]] = []
+    for fid, fname in zip(file_ids, file_names):
+        extracted = block_dir / f"{fid}.extracted.txt"
+        if not extracted.exists():
+            raise HTTPException(
+                404, f"Extracted text not found for file: {fname} (id: {fid})"
+            )
+        file_entries.append((extracted, fname))
+
+    return build_multi_file_preview_rows(
+        file_entries = file_entries,
+        preview_size = preview_size,
+        chunk_size = chunk_size,
+        chunk_overlap = chunk_overlap,
+    )
 
 
 @router.post("/seed/inspect", response_model = SeedInspectResponse)
@@ -306,14 +361,195 @@ def inspect_seed_dataset(payload: SeedInspectRequest) -> SeedInspectResponse:
     )
 
 
+def _extract_text_from_file(file_path: Path, ext: str) -> str:
+    """Extract text from uploaded file based on extension, converting to markdown where possible."""
+    if ext in {".txt", ".md"}:
+        raw = file_path.read_text(encoding = "utf-8", errors = "ignore")
+    elif ext == ".pdf":
+        import pymupdf4llm
+
+        raw = pymupdf4llm.to_markdown(
+            str(file_path), write_images = False, show_progress = False
+        )
+    elif ext == ".docx":
+        import mammoth
+
+        with open(str(file_path), "rb") as f:
+            result = mammoth.convert_to_markdown(f)
+            raw = result.value
+    else:
+        raise ValueError(f"Unsupported file type: {ext}")
+
+    return normalize_unstructured_text(raw)
+
+
+def _get_block_total_size(block_dir: Path) -> int:
+    """Sum file sizes in a block directory."""
+    if not block_dir.exists():
+        return 0
+    return sum(f.stat().st_size for f in block_dir.iterdir() if f.is_file())
+
+
+@router.post("/seed/upload-unstructured-file")
+async def upload_unstructured_file(
+    file: UploadFile = FastAPIFile(...),
+    block_id: str = Form(...),
+) -> UnstructuredFileUploadResponse:
+    _validate_safe_id(block_id, "block_id")
+
+    # Validate extension
+    original_filename = file.filename or "upload"
+    ext = Path(original_filename).suffix.lower()
+    if ext not in UNSTRUCTURED_ALLOWED_EXTS:
+        raise HTTPException(
+            400,
+            f"Unsupported file type: {ext}. Allowed: {', '.join(sorted(UNSTRUCTURED_ALLOWED_EXTS))}",
+        )
+
+    # Read file content
+    content = await file.read()
+    size_bytes = len(content)
+
+    if size_bytes == 0:
+        raise HTTPException(400, "Empty file not allowed")
+
+    # Validate per-file size
+    if size_bytes > MAX_FILE_SIZE:
+        raise HTTPException(
+            413, f"File too large ({size_bytes} bytes). Maximum is 50MB."
+        )
+
+    # Validate total size for this block
+    block_dir = UNSTRUCTURED_UPLOAD_ROOT / block_id
+    ensure_dir(block_dir)
+    current_total = _get_block_total_size(block_dir)
+    if current_total + size_bytes > MAX_TOTAL_SIZE:
+        raise HTTPException(413, "Total upload limit (500MB) exceeded")
+
+    # Generate file ID and store
+    file_id = uuid4().hex
+
+    # Save raw file
+    raw_path = block_dir / f"{file_id}{ext}"
+    raw_path.write_bytes(content)
+
+    # Extract text and save
+    try:
+        extracted_text = _extract_text_from_file(raw_path, ext)
+        if not extracted_text or not extracted_text.strip():
+            raw_path.unlink(missing_ok = True)
+            return UnstructuredFileUploadResponse(
+                file_id = file_id,
+                filename = original_filename,
+                size_bytes = size_bytes,
+                status = "error",
+                error = "No extractable text found in file",
+            )
+        extracted_path = block_dir / f"{file_id}.extracted.txt"
+        extracted_path.write_text(extracted_text, encoding = "utf-8")
+    except Exception as e:
+        # Cleanup raw file on extraction failure
+        raw_path.unlink(missing_ok = True)
+        return UnstructuredFileUploadResponse(
+            file_id = file_id,
+            filename = original_filename,
+            size_bytes = size_bytes,
+            status = "error",
+            error = f"Text extraction failed: {type(e).__name__}: {e}",
+        )
+
+    # Save metadata
+    try:
+        meta_path = block_dir / f"{file_id}.meta.json"
+        meta_path.write_text(
+            json.dumps(
+                {"original_filename": original_filename, "size_bytes": size_bytes}
+            ),
+            encoding = "utf-8",
+        )
+    except OSError:
+        raw_path.unlink(missing_ok = True)
+        extracted_path.unlink(missing_ok = True)
+        return UnstructuredFileUploadResponse(
+            file_id = file_id,
+            filename = original_filename,
+            size_bytes = size_bytes,
+            status = "error",
+            error = "Failed to save file metadata",
+        )
+
+    return UnstructuredFileUploadResponse(
+        file_id = file_id,
+        filename = original_filename,
+        size_bytes = size_bytes,
+        status = "ok",
+    )
+
+
+@router.delete("/seed/unstructured-file/{block_id}/{file_id}")
+async def remove_unstructured_file(block_id: str, file_id: str):
+    _validate_safe_id(block_id, "block_id")
+    _validate_safe_id(file_id, "file_id")
+
+    block_dir = UNSTRUCTURED_UPLOAD_ROOT / block_id
+    if not block_dir.exists():
+        raise HTTPException(404, "Block not found")
+
+    # Delete all files belonging to this file_id (raw, extracted, meta)
+    deleted = False
+    for f in block_dir.iterdir():
+        stem = f.name.split(".")[0]
+        if stem == file_id:
+            f.unlink()
+            deleted = True
+
+    if not deleted:
+        raise HTTPException(404, "File not found")
+
+    # If block dir is now empty, remove it
+    try:
+        if not any(block_dir.iterdir()):
+            block_dir.rmdir()
+    except OSError:
+        pass
+
+    return {"status": "ok"}
+
+
 @router.post("/seed/inspect-upload", response_model = SeedInspectResponse)
 def inspect_seed_upload(payload: SeedInspectUploadRequest) -> SeedInspectResponse:
+    # Multi-file flow
+    if payload.file_ids is not None:
+        _validate_safe_id(payload.block_id, "block_id")
+        for fid in payload.file_ids:
+            _validate_safe_id(fid, "file_id")
+        preview_rows = _read_preview_rows_from_multi_files(
+            block_id = payload.block_id,
+            file_ids = payload.file_ids,
+            file_names = payload.file_names,
+            preview_size = payload.preview_size,
+            chunk_size = payload.unstructured_chunk_size,
+            chunk_overlap = payload.unstructured_chunk_overlap,
+        )
+        columns = ["chunk_text", "source_file"] if preview_rows else []
+        resolved_paths = [
+            str(UNSTRUCTURED_UPLOAD_ROOT / payload.block_id / f"{fid}.extracted.txt")
+            for fid in payload.file_ids
+        ]
+        return SeedInspectResponse(
+            dataset_name = "unstructured_seed",
+            resolved_path = resolved_paths[0] if resolved_paths else "",
+            resolved_paths = resolved_paths,
+            columns = columns,
+            preview_rows = _serialize_preview_rows(preview_rows),
+        )
+
     seed_source_type = _normalize_optional_text(payload.seed_source_type) or "local"
     filename = _sanitize_filename(payload.filename)
     ext = Path(filename).suffix.lower()
     if seed_source_type == "unstructured":
-        if ext not in UNSTRUCTURED_UPLOAD_EXTS:
-            allowed = ", ".join(sorted(UNSTRUCTURED_UPLOAD_EXTS))
+        if ext not in UNSTRUCTURED_ALLOWED_EXTS:
+            allowed = ", ".join(sorted(UNSTRUCTURED_ALLOWED_EXTS))
             raise HTTPException(
                 status_code = 400,
                 detail = f"unsupported file type: {ext}. allowed: {allowed}",
@@ -329,8 +565,7 @@ def inspect_seed_upload(payload: SeedInspectUploadRequest) -> SeedInspectRespons
     file_bytes = _decode_base64_payload(payload.content_base64)
     if not file_bytes:
         raise HTTPException(status_code = 400, detail = "empty upload payload")
-    max_size_bytes = 50 * 1024 * 1024
-    if len(file_bytes) > max_size_bytes:
+    if len(file_bytes) > MAX_FILE_SIZE:
         raise HTTPException(status_code = 413, detail = "file too large (max 50MB)")
 
     ensure_dir(SEED_UPLOAD_DIR)
